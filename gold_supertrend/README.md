@@ -17,6 +17,9 @@ python backtest_supertrend.py --plot wynik.png
 # tylko pozycje long, inne parametry
 python backtest_supertrend.py --mode long-only --atr-period 14 --multiplier 2.5
 
+# 15 minut z Yahoo (tylko ostatnie ~60 dni), SuperTrend 12/3 + DEMA 200 z hl2
+python backtest_supertrend.py --interval 15m --atr-period 12 --ema 200 --ma-type dema --ma-source hl2
+
 # własne dane (np. eksport XAUUSD H1 z MT4/MT5 albo CSV ze Stooq)
 python backtest_supertrend.py --csv xauusd_h1.csv --plot wynik.png --trades-csv transakcje.csv
 
@@ -51,6 +54,10 @@ Wszystkie opcje: `python backtest_supertrend.py --help`
 ## Filtr trendu EMA
 
 Filtr jest domyślnie wyłączony. Włączasz go opcją `--ema 200` (możesz podać dowolny okres, np. `--ema 100`).
+
+- `--ma-type dema` zamienia EMA na DEMA (podwójna EMA: 2×EMA − EMA(EMA)), która szybciej reaguje na zmiany ceny.
+- `--ma-source hl2` liczy średnią z (High+Low)/2 zamiast z ceny zamknięcia, tak jak „source” w TradingView. Dostępne źródła to `close`, `hl2`, `hlc3` i `ohlc4`.
+- Przykład odpowiadający wskaźnikom „Supertrend 12 hl2 3” i „DEMA 200 hl2” z TradingView: `--atr-period 12 --multiplier 3 --ema 200 --ma-type dema --ma-source hl2`.
 
 - LONG otwiera się tylko wtedy, gdy SuperTrend jest wzrostowy i cena zamknęła się nad EMA.
 - SHORT otwiera się tylko wtedy, gdy SuperTrend jest spadkowy i cena zamknęła się pod EMA.

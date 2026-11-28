@@ -15,7 +15,7 @@ Zasady strategii
 * Koszt transakcyjny (prowizja + spread/poślizg) w punktach bazowych za stronę.
 * Opcjonalnie stop loss i take profit (w % ceny, w ATR albo TP jako wielokrotność ryzyka).
   Po wyjściu z SL/TP strategia czeka na kolejną zmianę trendu SuperTrend.
-* Opcjonalny filtr trendu EMA (np. 200): LONG tylko nad EMA, SHORT tylko pod EMA.
+* Opcjonalny filtr trendu EMA albo DEMA (np. 200): LONG tylko nad średnią, SHORT tylko pod.
 
 Źródła danych
 -------------
@@ -35,6 +35,7 @@ Przykłady
     python backtest_supertrend.py --sl-pct 1.5 --tp-pct 4 --mode long-only
     python backtest_supertrend.py --ema 200 --sl-atr 2 --tp-rr 2 --plot wynik.png
     python backtest_supertrend.py --ema 200 --leverage 5
+    python backtest_supertrend.py --csv xauusd_m15.csv --atr-period 12 --ema 200 --ma-type dema --ma-source hl2
 """
 
 from __future__ import annotations
@@ -84,15 +85,20 @@ def load_csv(path: str) -> pd.DataFrame:
     return _clean_ohlc(df)
 
 
-def load_yahoo(ticker: str, start: str | None, end: str | None, interval: str) -> pd.DataFrame:
-    """Pobiera OHLC z Yahoo Finance."""
+def load_yahoo(ticker: str, start: str | None, end: str | None, interval: str,
+               period: str | None = None) -> pd.DataFrame:
+    """Pobiera OHLC z Yahoo Finance (start/end albo `period`, np. "60d")."""
     try:
         import yfinance as yf
     except ImportError:
         sys.exit("Brak pakietu yfinance. Zainstaluj go: pip install yfinance  (albo użyj --csv)")
 
-    df = yf.download(ticker, start=start, end=end, interval=interval,
-                     auto_adjust=False, progress=False)
+    if period:
+        df = yf.download(ticker, period=period, interval=interval, auto_adjust=False,
+                         progress=False)
+    else:
+        df = yf.download(ticker, start=start, end=end, interval=interval,
+                         auto_adjust=False, progress=False)
     if df is None or df.empty:
         sys.exit(f"Nie udało się pobrać danych dla {ticker}. Sprawdź ticker/połączenie albo użyj --csv.")
     if isinstance(df.columns, pd.MultiIndex):  # nowsze yfinance zwracają MultiIndex
@@ -185,18 +191,47 @@ def supertrend(df: pd.DataFrame, atr_period: int = 10, multiplier: float = 3.0) 
     return out
 
 
-def add_ema(df: pd.DataFrame, period: int = 200) -> pd.DataFrame:
+def price_source(df: pd.DataFrame, source: str = "close") -> np.ndarray:
+    """Źródło ceny jak w TradingView: close, open, hl2, hlc3, ohlc4."""
+    o, h, l, c = (df[k].to_numpy(dtype=float) for k in ("Open", "High", "Low", "Close"))
+    sources = {"close": c, "open": o, "hl2": (h + l) / 2, "hlc3": (h + l + c) / 3,
+               "ohlc4": (o + h + l + c) / 4}
+    if source not in sources:
+        raise ValueError(f"source musi być jednym z: {', '.join(sources)}")
+    return sources[source]
+
+
+def _ema_array(x: np.ndarray, period: int) -> np.ndarray:
+    """EMA z rozgrzewką: pierwsza wartość = średnia prosta z `period` pierwszych liczb."""
+    out = np.full(len(x), np.nan)
+    valid = np.flatnonzero(~np.isnan(x))
+    if len(valid) < period:
+        return out
+    s0 = valid[0]
+    alpha = 2.0 / (period + 1)
+    out[s0 + period - 1] = x[s0:s0 + period].mean()
+    for i in range(s0 + period, len(x)):
+        out[i] = alpha * x[i] + (1 - alpha) * out[i - 1]
+    return out
+
+
+def add_ema(df: pd.DataFrame, period: int = 200, kind: str = "ema",
+            source: str = "close") -> pd.DataFrame:
     """
-    Dodaje kolumnę EMA (wykładnicza średnia z Close). Pierwsza wartość = średnia prosta
-    z `period` świec, wcześniej NaN, więc filtr nie działa, dopóki EMA się nie "rozgrzeje".
+    Dodaje kolumnę EMA = linia filtra trendu:
+      kind="ema"  -> EMA(źródło, period)
+      kind="dema" -> DEMA = 2*EMA - EMA(EMA)  (szybsza, mniej opóźniona)
+    Wcześniej niż po rozgrzewce (EMA: period świec, DEMA: 2*period-1) wartość = NaN,
+    więc filtr nie wpuszcza wtedy żadnych wejść.
     """
-    close = df["Close"].to_numpy(dtype=float)
-    ema = np.full(len(close), np.nan)
-    if len(close) >= period:
-        alpha = 2.0 / (period + 1)
-        ema[period - 1] = close[:period].mean()
-        for i in range(period, len(close)):
-            ema[i] = alpha * close[i] + (1 - alpha) * ema[i - 1]
+    src = price_source(df, source)
+    e1 = _ema_array(src, period)
+    if kind == "ema":
+        ema = e1
+    elif kind == "dema":
+        ema = 2 * e1 - _ema_array(e1, period)
+    else:
+        raise ValueError("kind musi być 'ema' albo 'dema'")
     out = df.copy()
     out["EMA"] = ema
     return out
@@ -563,7 +598,7 @@ def _fmt(x) -> str:
     return f"{x:,.2f}"
 
 
-def plot_results(res: BacktestResult, path: str, title: str) -> None:
+def plot_results(res: BacktestResult, path: str, title: str, ma_label: str = "EMA") -> None:
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -596,7 +631,7 @@ def plot_results(res: BacktestResult, path: str, title: str) -> None:
     # 1) Cena + SuperTrend
     ax1.plot(d.index, d["Close"], color=ink, linewidth=1.0, label="Cena zamknięcia")
     if "EMA" in d.columns:
-        ax1.plot(d.index, d["EMA"], color=c_ema, linewidth=1.5, label="EMA (filtr trendu)")
+        ax1.plot(d.index, d["EMA"], color=c_ema, linewidth=1.5, label=f"{ma_label} (filtr trendu)")
     st_up = d["ST"].where(d["ST_dir"] == 1)
     st_dn = d["ST"].where(d["ST_dir"] == -1)
     ax1.plot(d.index, st_up, color=up, linewidth=2, label="SuperTrend – trend wzrostowy")
@@ -618,15 +653,18 @@ def plot_results(res: BacktestResult, path: str, title: str) -> None:
                         facecolor="white", edgecolor=ink, linewidth=1.5, zorder=6,
                         label="Wyjście – take profit")
     ax1.set_ylabel("Cena (USD)", color=ink2)
-    ax1.set_title(title, color=ink, fontsize=13, loc="left")
-    ax1.legend(loc="upper left", frameon=False, fontsize=9, labelcolor=ink2,
-               ncol=2 if len(ax1.get_legend_handles_labels()[0]) > 5 else 1)
+    # legenda nad wykresem, żeby nie zasłaniała ceny
+    n_items = len(ax1.get_legend_handles_labels()[0])
+    rows = -(-n_items // 4)
+    ax1.legend(loc="lower left", bbox_to_anchor=(0, 1.0), frameon=False, fontsize=9,
+               labelcolor=ink2, ncol=min(4, n_items))
+    ax1.set_title(title, color=ink, fontsize=13, loc="left", pad=10 + rows * 17)
 
     # 2) Krzywa kapitału
     ax2.plot(d.index, d["Equity"], color=c_strat, linewidth=2, label="SuperTrend")
     ax2.plot(d.index, d["BuyHold"], color=c_bh, linewidth=2, label="Buy & Hold")
     ax2.set_ylabel("Kapitał", color=ink2)
-    ax2.legend(loc="upper left", frameon=False, fontsize=9, labelcolor=ink2)
+    ax2.legend(loc="best", frameon=False, fontsize=9, labelcolor=ink2)
     for series, color in ((d["Equity"], c_strat), (d["BuyHold"], c_bh)):
         ax2.annotate(f"{series.iloc[-1]:,.0f}", xy=(d.index[-1], series.iloc[-1]),
                      xytext=(6, 0), textcoords="offset points", va="center",
@@ -651,6 +689,9 @@ def plot_results(res: BacktestResult, path: str, title: str) -> None:
 
 # Przybliżona liczba dni kalendarzowych na świecę (do pobrania historii na rozgrzewkę)
 _CAL_DAYS_PER_BAR = {"1d": 1.5, "5d": 7.5, "1wk": 7.5, "1mo": 31, "3mo": 92}
+# Ile historii Yahoo udostępnia dla interwałów śróddziennych
+_YAHOO_INTRADAY_MAX = {"1m": "7d", "2m": "60d", "5m": "60d", "15m": "60d", "30m": "60d",
+                       "60m": "730d", "90m": "60d", "1h": "730d"}
 
 
 def _floats(s: str) -> list[float]:
@@ -671,7 +712,7 @@ def parse_args(argv=None) -> argparse.Namespace:
                      help="data początkowa (dla Yahoo domyślnie 2010-01-01, dla CSV cały plik)")
     src.add_argument("--end", default=None, help="data końcowa")
     src.add_argument("--interval", default="1d",
-                     help="interwał Yahoo: 1d, 1wk, 1h (1h tylko ~730 dni wstecz)")
+                     help="interwał Yahoo: 1wk, 1d, 1h (ok. 2 lata wstecz), 15m (60 dni wstecz)")
 
     st = p.add_argument_group("strategia")
     st.add_argument("--atr-period", type=int, default=10, help="okres ATR")
@@ -687,6 +728,10 @@ def parse_args(argv=None) -> argparse.Namespace:
                      help="filtr EMA, np. 200: LONG tylko nad EMA, SHORT tylko pod EMA")
     flt.add_argument("--ema-exit", action="store_true",
                      help="zamykaj pozycję, gdy cena zamknie się po złej stronie EMA")
+    flt.add_argument("--ma-type", choices=["ema", "dema"], default="ema",
+                     help="rodzaj średniej w filtrze: ema albo dema (podwójna EMA)")
+    flt.add_argument("--ma-source", choices=["close", "hl2", "hlc3", "ohlc4"], default="close",
+                     help="z jakiej ceny liczyć średnią (jak 'source' w TradingView)")
 
     lev = p.add_argument_group("dźwignia (domyślnie brak)")
     lev.add_argument("--leverage", type=float, default=1.0,
@@ -737,16 +782,26 @@ def main(argv=None) -> None:
 
     # Wskaźniki liczymy także na świecach sprzed --start (rozgrzewka), a sam backtest
     # zaczyna się dokładnie od --start - tak samo dla strategii i dla Buy & Hold.
-    warmup = max(a.ema or 0, a.atr_period, max(a.periods) if a.optimize else 0)
+    ma_warmup = (a.ema or 0) * (2 if a.ma_type == "dema" else 1)
+    warmup = max(ma_warmup, a.atr_period, max(a.periods) if a.optimize else 0)
+    ma_label = f"{a.ma_type.upper()} {a.ema}" + (f" ({a.ma_source})" if a.ma_source != "close" else "")
     if a.csv:
         df = load_csv(a.csv)                                 # cały plik = maks. historia
         if a.end:
             df = df[df.index <= pd.Timestamp(a.end)]
         first = pd.Timestamp(a.start) if a.start else None
         name = a.csv
+    elif a.interval in _YAHOO_INTRADAY_MAX:
+        # Yahoo daje dane śróddzienne tylko z ostatnich dni -> pobierz maksimum,
+        # pierwsze świece posłużą do rozgrzania wskaźników
+        df = load_yahoo(a.ticker, None, None, a.interval, period=_YAHOO_INTRADAY_MAX[a.interval])
+        if a.end:
+            df = df[df.index <= pd.Timestamp(a.end)]
+        first = pd.Timestamp(a.start) if a.start else None
+        name = f"{a.ticker} {a.interval}"
     else:
         first = pd.Timestamp(a.start or "2010-01-01")
-        days_per_bar = _CAL_DAYS_PER_BAR.get(a.interval, 0)  # intraday: bez zapasu (limity Yahoo)
+        days_per_bar = _CAL_DAYS_PER_BAR.get(a.interval, 0)
         dl_start = first - pd.Timedelta(days=int(warmup * days_per_bar * 1.2) + 1)
         df = load_yahoo(a.ticker, f"{dl_start:%Y-%m-%d}", a.end, a.interval)
         name = a.ticker
@@ -754,10 +809,10 @@ def main(argv=None) -> None:
     if len(_from(df, first)) < 2 or len(df) <= warmup + 1:
         sys.exit(f"Za mało danych do backtestu ({len(df)} świec, rozgrzewka wskaźników: {warmup}).")
     if a.ema:
-        df = add_ema(df, a.ema)
+        df = add_ema(df, a.ema, a.ma_type, a.ma_source)
         cold = int(_from(df, first)["EMA"].isna().sum())
         if cold:
-            print(f"Uwaga: za mało historii przed startem - EMA {a.ema} jest gotowa dopiero "
+            print(f"Uwaga: za mało historii przed startem - {ma_label} jest gotowa dopiero "
                   f"po {cold} świecach backtestu (do tego czasu brak wejść).")
     bt = dict(mode=a.mode, fee_bps=a.fee_bps, initial_capital=a.capital, stops=stops,
               ema_filter=bool(a.ema), ema_exit=a.ema_exit, leverage=a.leverage,
@@ -772,7 +827,7 @@ def main(argv=None) -> None:
     ind = _from(supertrend(df, period, mult), first)
     title = f"SuperTrend({period}, {mult:g}) – {name} – {a.mode}, koszt {a.fee_bps:g} bps/stronę"
     if a.ema:
-        title += f" – filtr EMA {a.ema}" + (" (+wyjście)" if a.ema_exit else "")
+        title += f" – filtr {ma_label}" + (" (+wyjście)" if a.ema_exit else "")
     if stops.active:
         title += f" – {stops.describe()}"
     if a.leverage != 1:
@@ -798,7 +853,7 @@ def main(argv=None) -> None:
         res.trades.to_csv(a.trades_csv, index=False)
         print(f"\nTransakcje zapisane: {a.trades_csv}")
     if a.plot:
-        plot_results(res, a.plot, title)
+        plot_results(res, a.plot, title, ma_label.split(" (")[0] if a.ema else "EMA")
 
 
 if __name__ == "__main__":
