@@ -26,6 +26,9 @@ python backtest_supertrend.py --ema 200 --plot wynik.png
 # EMA 200 + stop loss 2×ATR + take profit 1:2
 python backtest_supertrend.py --ema 200 --sl-atr 2 --tp-rr 2 --plot wynik.png
 
+# dźwignia 5× ze stop-outem brokera przy 50% depozytu
+python backtest_supertrend.py --ema 200 --leverage 5
+
 # stop loss 2×ATR i take profit 2× ryzyko (1:2)
 python backtest_supertrend.py --sl-atr 2 --tp-rr 2 --plot wynik.png
 
@@ -56,6 +59,15 @@ Filtr jest domyślnie wyłączony. Włączasz go opcją `--ema 200` (możesz pod
 - `--ema-exit` dodatkowo zamyka pozycję, gdy cena zamknie się po złej stronie EMA. W liście transakcji taki powód wyjścia to „EMA”. Uwaga: przy cenie krążącej wokół EMA daje to dużo krótkich transakcji.
 
 Wskaźniki (EMA, ATR) liczone są także na świecach sprzed `--start`, żeby EMA 200 była gotowa od pierwszego dnia backtestu. Dla Yahoo skrypt sam pobiera dodatkową historię (dla interwałów od 1d wzwyż). Dla pliku CSV używana jest cała historia z pliku. Jeśli jest jej za mało, skrypt wypisze ostrzeżenie.
+
+## Dźwignia
+
+`--leverage 5` oznacza pozycję 5× większą niż kapitał (depozyt = cały kapitał). `--stop-out 50` (domyślnie) to poziom depozytu, przy którym broker zamyka pozycję. W UE dla klientów detalicznych wynosi on 50%, a maksymalna dźwignia na złoto to 1:20.
+
+- Przy 20× stop-out następuje już przy ruchu ceny o ~2,5% przeciwko pozycji. Strata wynosi wtedy połowę kapitału.
+- Gdy cena otworzy się z luką za poziomem stop-outu, pozycja zamyka się po cenie otwarcia. Kapitał nie spada poniżej zera (ochrona przed ujemnym saldem).
+- Koszt transakcyjny liczony jest od wartości pozycji, więc rośnie razem z dźwignią.
+- Backtest nie uwzględnia swapów (kosztu trzymania pozycji przez noc). Przy dużej dźwigni mocno obniżają one wynik.
 
 ## Stop loss i take profit
 

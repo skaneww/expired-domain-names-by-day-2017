@@ -34,6 +34,7 @@ Przykłady
     python backtest_supertrend.py --sl-atr 2 --tp-rr 2 --plot wynik.png
     python backtest_supertrend.py --sl-pct 1.5 --tp-pct 4 --mode long-only
     python backtest_supertrend.py --ema 200 --sl-atr 2 --tp-rr 2 --plot wynik.png
+    python backtest_supertrend.py --ema 200 --leverage 5
 """
 
 from __future__ import annotations
@@ -271,7 +272,8 @@ class BacktestResult:
 def run_backtest(df: pd.DataFrame, mode: str = "long-short", fee_bps: float = 2.0,
                  initial_capital: float = 10_000.0,
                  stops: StopRules | None = None, ema_filter: bool = False,
-                 ema_exit: bool = False) -> BacktestResult:
+                 ema_exit: bool = False, leverage: float = 1.0,
+                 stop_out: float = 50.0) -> BacktestResult:
     """
     df musi zawierać Open/High/Low/Close, ATR oraz ST_dir (wynik funkcji supertrend()).
 
@@ -293,6 +295,15 @@ def run_backtest(df: pd.DataFrame, mode: str = "long-short", fee_bps: float = 2.
         cena przetnie EMA w kierunku trwającego trendu SuperTrend,
       * filtr blokuje tylko WEJŚCIA; otwarta pozycja trwa do zmiany SuperTrendu / SL / TP,
       * ema_exit=True: dodatkowo zamknij pozycję, gdy cena zamknie się po złej stronie EMA.
+
+    Dźwignia (leverage > 1), jak na rachunku CFD:
+      * wartość pozycji = dźwignia × kapitał, depozyt = cały kapitał,
+      * koszt transakcyjny liczony od wartości pozycji (rośnie razem z dźwignią),
+      * stop-out: broker zamyka pozycję, gdy kapitał spadnie do `stop_out`% depozytu
+        (w UE dla klientów detalicznych 50%); przy 20× to ruch ceny o ~2,5% przeciwko nam,
+      * luka cenowa za poziomem stop-outu -> zamknięcie po cenie otwarcia,
+        ochrona przed ujemnym saldem: kapitał nie spada poniżej zera,
+      * po stop-oucie (jak po SL) strategia czeka na kolejną zmianę trendu.
     """
     if mode not in ("long-short", "long-only", "short-only"):
         raise ValueError("mode musi być: long-short, long-only albo short-only")
@@ -326,11 +337,17 @@ def run_backtest(df: pd.DataFrame, mode: str = "long-short", fee_bps: float = 2.
     side = 0
     blocked = 0                      # kierunek trendu zablokowany po wyjściu z SL/TP
     trades = []
+    if leverage <= 0:
+        raise ValueError("leverage musi być dodatnia")
+    levered = leverage > 1
+    so = stop_out / 100.0
+    liq = np.nan                     # cena stop-outu (tylko z dźwignią)
 
     def close_position(i_out: int, exit_price: float, reason: str) -> None:
         nonlocal cash, units, side
         cash += units * (exit_price - entry_price)
         cash -= abs(units) * exit_price * fee
+        cash = max(cash, 0.0)                                # ochrona przed ujemnym saldem
         trades.append(["LONG" if side > 0 else "SHORT", idx[entry_i], entry_price,
                        idx[i_out], exit_price, i_out - entry_i,
                        (cash / start_equity - 1.0) * 100.0, reason, False])
@@ -356,34 +373,41 @@ def run_backtest(df: pd.DataFrame, mode: str = "long-short", fee_bps: float = 2.
         if want != side:
             if side != 0:
                 close_position(i, o[i], exit_reason)
-            if want != 0:
+            if want != 0 and cash > initial_capital * 1e-6:  # konto wyzerowane -> koniec
                 start_equity = cash
-                cash -= cash * fee
-                units = want * cash / o[i]
+                cash -= cash * fee * leverage
+                units = want * leverage * cash / o[i]
                 entry_price, entry_i, side = o[i], i, want
                 sl, tp = stops.levels(side, entry_price, atr[i - 1])
+                if levered:                                  # depozyt = cash
+                    liq = entry_price - side * (1 - so) * cash / abs(units)
         pos[i] = side
 
-        # 2) Stop loss / take profit w trakcie świecy
-        if side != 0 and stops.active:
-            sl_line[i], tp_line[i] = sl, tp
+        # 2) Stop loss / stop-out / take profit w trakcie świecy
+        if side != 0 and (stops.active or levered):
+            if stops.active:
+                sl_line[i], tp_line[i] = sl, tp
+            # poziom "przeciwko nam": SL albo stop-out brokera - ten, który cena trafi pierwszy
+            adv, adv_reason = sl, "SL"
+            if levered and (np.isnan(adv) or (side > 0 and liq > adv) or (side < 0 and liq < adv)):
+                adv, adv_reason = liq, "Stop-out"
             exit_price, reason = None, None
             if side > 0:
-                if not np.isnan(sl) and o[i] <= sl:
-                    exit_price, reason = o[i], "SL"          # luka poniżej stopa
+                if not np.isnan(adv) and o[i] <= adv:
+                    exit_price, reason = o[i], adv_reason    # luka poniżej stopa
                 elif not np.isnan(tp) and o[i] >= tp:
                     exit_price, reason = o[i], "TP"          # luka powyżej TP
-                elif not np.isnan(sl) and lo[i] <= sl:
-                    exit_price, reason = sl, "SL"
+                elif not np.isnan(adv) and lo[i] <= adv:
+                    exit_price, reason = adv, adv_reason
                 elif not np.isnan(tp) and h[i] >= tp:
                     exit_price, reason = tp, "TP"
             else:
-                if not np.isnan(sl) and o[i] >= sl:
-                    exit_price, reason = o[i], "SL"
+                if not np.isnan(adv) and o[i] >= adv:
+                    exit_price, reason = o[i], adv_reason
                 elif not np.isnan(tp) and o[i] <= tp:
                     exit_price, reason = o[i], "TP"
-                elif not np.isnan(sl) and h[i] >= sl:
-                    exit_price, reason = sl, "SL"
+                elif not np.isnan(adv) and h[i] >= adv:
+                    exit_price, reason = adv, adv_reason
                 elif not np.isnan(tp) and lo[i] <= tp:
                     exit_price, reason = tp, "TP"
             if exit_price is not None:
@@ -415,6 +439,8 @@ def run_backtest(df: pd.DataFrame, mode: str = "long-short", fee_bps: float = 2.
         if ema_exit:
             stats["Wyjścia przez EMA"] = int((reasons == "EMA").sum())
         stats["Wyjścia przez sygnał"] = int((reasons == "Sygnał").sum())
+    if levered:
+        stats["Stop-outy (broker)"] = int((trades["Powód wyjścia"] == "Stop-out").sum())
     bh_stats = _compute_stats(d["BuyHold"], idx, None, exposure=1.0)
     return BacktestResult(d, trades, stats, bh_stats)
 
@@ -427,12 +453,16 @@ def _periods_per_year(index: pd.DatetimeIndex) -> float:
 def _compute_stats(equity: pd.Series, index: pd.DatetimeIndex, trades: pd.DataFrame | None,
                    exposure: float) -> dict:
     eq = equity.to_numpy(dtype=float)
-    rets = np.diff(eq) / eq[:-1]
+    # po wyzerowaniu konta (dźwignia) zwroty = 0, żeby uniknąć dzielenia przez zero
+    rets = np.divide(np.diff(eq), eq[:-1], out=np.zeros(len(eq) - 1), where=eq[:-1] > 0)
     ppy = _periods_per_year(index)
     years = (index[-1] - index[0]).days / 365.25
 
     total = eq[-1] / eq[0] - 1.0
-    cagr = (eq[-1] / eq[0]) ** (1 / years) - 1.0 if years > 0 and eq[-1] > 0 else np.nan
+    if eq[-1] <= 0:
+        cagr = -1.0
+    else:
+        cagr = (eq[-1] / eq[0]) ** (1 / years) - 1.0 if years > 0 else np.nan
     vol = rets.std(ddof=1) * np.sqrt(ppy) if len(rets) > 1 else np.nan
     sharpe = rets.mean() / rets.std(ddof=1) * np.sqrt(ppy) if len(rets) > 1 and rets.std() > 0 else np.nan
     downside = rets[rets < 0]
@@ -475,22 +505,20 @@ def _compute_stats(equity: pd.Series, index: pd.DatetimeIndex, trades: pd.DataFr
 # Optymalizacja parametrów
 # --------------------------------------------------------------------------- #
 
-def optimize(df: pd.DataFrame, periods, multipliers, mode: str, fee_bps: float,
-             metric: str, split: float | None, stops: StopRules | None = None,
-             ema_filter: bool = False, ema_exit: bool = False, first=None,
-             top: int = 10) -> tuple[pd.DataFrame, tuple]:
+def optimize(df: pd.DataFrame, periods, multipliers, metric: str, split: float | None,
+             first=None, top: int = 10, **bt_kwargs) -> tuple[pd.DataFrame, tuple]:
     """
     Siatka parametrów. Gdy podano split (np. 0.7), parametry dobierane są na pierwszych 70%
     danych (in-sample), a najlepszy zestaw jest sprawdzany na pozostałych 30% (out-of-sample).
     `first` = początek backtestu; wcześniejsze świece służą tylko do rozgrzania wskaźników.
+    `bt_kwargs` = ustawienia przekazywane do run_backtest (mode, fee_bps, stops, ...).
     """
     base = _from(df, first)
     cut = int(len(base) * split) if split else len(base)
     rows = []
     for p, m in itertools.product(periods, multipliers):
         ind = _from(supertrend(df, p, m), first)   # wskaźnik na całości -> brak luki na rozgrzewkę
-        res = run_backtest(ind.iloc[:cut], mode, fee_bps, stops=stops,
-                           ema_filter=ema_filter, ema_exit=ema_exit)
+        res = run_backtest(ind.iloc[:cut], **bt_kwargs)
         rows.append({"ATR": p, "Mnożnik": m, **{k: res.stats[k] for k in
                      ("CAGR %", "Sharpe", "Max drawdown %", "Calmar", "Profit factor",
                       "Liczba transakcji")}})
@@ -660,6 +688,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     flt.add_argument("--ema-exit", action="store_true",
                      help="zamykaj pozycję, gdy cena zamknie się po złej stronie EMA")
 
+    lev = p.add_argument_group("dźwignia (domyślnie brak)")
+    lev.add_argument("--leverage", type=float, default=1.0,
+                     help="dźwignia, np. 20 = pozycja 20× większa niż kapitał")
+    lev.add_argument("--stop-out", type=float, default=50.0,
+                     help="poziom depozytu w %%, przy którym broker zamyka pozycję (UE: 50)")
+
     risk = p.add_argument_group("stop loss / take profit (od ceny wejścia, domyślnie wyłączone)")
     risk.add_argument("--sl-pct", type=float, default=None, help="stop loss w %% ceny, np. 1.5")
     risk.add_argument("--sl-atr", type=float, default=None,
@@ -698,6 +732,8 @@ def main(argv=None) -> None:
         sys.exit("--ema-exit wymaga --ema (np. --ema 200)")
     if a.ema is not None and a.ema < 2:
         sys.exit("--ema musi być >= 2")
+    if a.leverage <= 0 or not 0 <= a.stop_out < 100:
+        sys.exit("--leverage musi być > 0, a --stop-out w przedziale 0-100")
 
     # Wskaźniki liczymy także na świecach sprzed --start (rozgrzewka), a sam backtest
     # zaczyna się dokładnie od --start - tak samo dla strategii i dla Buy & Hold.
@@ -724,12 +760,13 @@ def main(argv=None) -> None:
             print(f"Uwaga: za mało historii przed startem - EMA {a.ema} jest gotowa dopiero "
                   f"po {cold} świecach backtestu (do tego czasu brak wejść).")
     bt = dict(mode=a.mode, fee_bps=a.fee_bps, initial_capital=a.capital, stops=stops,
-              ema_filter=bool(a.ema), ema_exit=a.ema_exit)
+              ema_filter=bool(a.ema), ema_exit=a.ema_exit, leverage=a.leverage,
+              stop_out=a.stop_out)
 
     period, mult = a.atr_period, a.multiplier
     if a.optimize:
-        _, (period, mult) = optimize(df, a.periods, a.multipliers, a.mode, a.fee_bps,
-                                     a.metric, a.split, stops, bool(a.ema), a.ema_exit, first)
+        _, (period, mult) = optimize(df, a.periods, a.multipliers, a.metric, a.split,
+                                     first=first, **bt)
         print(f"\nNajlepsze parametry: ATR={period}, mnożnik={mult}")
 
     ind = _from(supertrend(df, period, mult), first)
@@ -738,6 +775,8 @@ def main(argv=None) -> None:
         title += f" – filtr EMA {a.ema}" + (" (+wyjście)" if a.ema_exit else "")
     if stops.active:
         title += f" – {stops.describe()}"
+    if a.leverage != 1:
+        title += f" – dźwignia {a.leverage:g}×"
 
     if a.optimize and a.split:
         cut = int(len(ind) * a.split)
