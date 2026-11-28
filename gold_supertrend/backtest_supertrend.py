@@ -13,6 +13,8 @@ Zasady strategii
 * Sygnał powstaje na zamknięciu świecy, a zlecenie wykonuje się po cenie
   OTWARCIA następnej świecy, więc nie ma "patrzenia w przyszłość" (look-ahead bias).
 * Koszt transakcyjny (prowizja + spread/poślizg) w punktach bazowych za stronę.
+* Opcjonalnie stop loss i take profit (w % ceny, w ATR albo TP jako wielokrotność ryzyka).
+  Po wyjściu z SL/TP strategia czeka na kolejną zmianę trendu SuperTrend.
 
 Źródła danych
 -------------
@@ -28,6 +30,8 @@ Przykłady
     python backtest_supertrend.py --mode long-only --fee-bps 3
     python backtest_supertrend.py --csv xauusd_h1.csv --plot wynik.png --trades-csv transakcje.csv
     python backtest_supertrend.py --optimize --split 0.7
+    python backtest_supertrend.py --sl-atr 2 --tp-rr 2 --plot wynik.png
+    python backtest_supertrend.py --sl-pct 1.5 --tp-pct 4 --mode long-only
 """
 
 from __future__ import annotations
@@ -179,6 +183,61 @@ def supertrend(df: pd.DataFrame, atr_period: int = 10, multiplier: float = 3.0) 
 # --------------------------------------------------------------------------- #
 
 @dataclass
+class StopRules:
+    """
+    Stop loss i take profit liczone od ceny wejścia. Każde pole jest opcjonalne.
+      sl_pct / tp_pct  - odległość w % ceny wejścia (np. 1.5 = 1,5%)
+      sl_atr / tp_atr  - odległość jako wielokrotność ATR ze świecy sygnałowej
+      tp_rr            - take profit jako wielokrotność odległości stop lossa (risk:reward)
+    """
+    sl_pct: float | None = None
+    sl_atr: float | None = None
+    tp_pct: float | None = None
+    tp_atr: float | None = None
+    tp_rr: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.sl_pct is not None and self.sl_atr is not None:
+            raise ValueError("Podaj tylko jeden stop loss: sl_pct albo sl_atr")
+        if sum(x is not None for x in (self.tp_pct, self.tp_atr, self.tp_rr)) > 1:
+            raise ValueError("Podaj tylko jeden take profit: tp_pct, tp_atr albo tp_rr")
+        if self.tp_rr is not None and self.sl_pct is None and self.sl_atr is None:
+            raise ValueError("tp_rr wymaga stop lossa (sl_pct albo sl_atr)")
+        for name in ("sl_pct", "sl_atr", "tp_pct", "tp_atr", "tp_rr"):
+            v = getattr(self, name)
+            if v is not None and v <= 0:
+                raise ValueError(f"{name} musi być dodatni")
+
+    @property
+    def active(self) -> bool:
+        return any(v is not None for v in (self.sl_pct, self.sl_atr, self.tp_pct,
+                                           self.tp_atr, self.tp_rr))
+
+    def levels(self, side: float, entry: float, atr: float) -> tuple[float, float]:
+        """Zwraca (poziom SL, poziom TP); NaN = brak danego zlecenia."""
+        sl_dist = (entry * self.sl_pct / 100 if self.sl_pct is not None
+                   else atr * self.sl_atr if self.sl_atr is not None else np.nan)
+        tp_dist = (entry * self.tp_pct / 100 if self.tp_pct is not None
+                   else atr * self.tp_atr if self.tp_atr is not None
+                   else sl_dist * self.tp_rr if self.tp_rr is not None else np.nan)
+        return entry - side * sl_dist, entry + side * tp_dist
+
+    def describe(self) -> str:
+        parts = []
+        if self.sl_pct is not None:
+            parts.append(f"SL {self.sl_pct:g}%")
+        if self.sl_atr is not None:
+            parts.append(f"SL {self.sl_atr:g}×ATR")
+        if self.tp_pct is not None:
+            parts.append(f"TP {self.tp_pct:g}%")
+        if self.tp_atr is not None:
+            parts.append(f"TP {self.tp_atr:g}×ATR")
+        if self.tp_rr is not None:
+            parts.append(f"TP {self.tp_rr:g}R")
+        return ", ".join(parts)
+
+
+@dataclass
 class BacktestResult:
     data: pd.DataFrame        # świece + wskaźnik + pozycja + equity
     trades: pd.DataFrame      # lista transakcji
@@ -187,72 +246,129 @@ class BacktestResult:
 
 
 def run_backtest(df: pd.DataFrame, mode: str = "long-short", fee_bps: float = 2.0,
-                 initial_capital: float = 10_000.0) -> BacktestResult:
+                 initial_capital: float = 10_000.0,
+                 stops: StopRules | None = None) -> BacktestResult:
     """
-    df musi zawierać Open/High/Low/Close oraz ST_dir (wynik funkcji supertrend()).
+    df musi zawierać Open/High/Low/Close, ATR oraz ST_dir (wynik funkcji supertrend()).
 
     Symulacja jak na rachunku: przy każdym wejściu kupujemy/sprzedajemy tyle uncji,
     ile wynosi cały bieżący kapitał (bez dźwigni), i trzymamy tę liczbę uncji do wyjścia.
     Kapitał jest wyceniany na zamknięciu każdej świecy.
+
+    Stop loss / take profit (jeśli ustawione):
+      * poziomy liczone przy wejściu od ceny wejścia (ATR ze świecy sygnałowej),
+      * sprawdzane w każdej świecy na podstawie High/Low, także w świecy wejścia,
+      * luka cenowa za poziomem -> wykonanie po cenie otwarcia (realny poślizg),
+      * SL i TP trafione w tej samej świecy -> przyjmujemy SL (wariant ostrożny),
+      * po wyjściu z SL/TP czekamy na kolejną zmianę trendu SuperTrend
+        (nie wchodzimy ponownie w tym samym trendzie).
     """
+    if mode not in ("long-short", "long-only", "short-only"):
+        raise ValueError("mode musi być: long-short, long-only albo short-only")
+    allowed = {"long-short": (1, -1), "long-only": (1,), "short-only": (-1,)}[mode]
+    stops = stops or StopRules()
+
     d = df.copy()
     o = d["Open"].to_numpy(dtype=float)
+    h = d["High"].to_numpy(dtype=float)
+    lo = d["Low"].to_numpy(dtype=float)
     c = d["Close"].to_numpy(dtype=float)
+    atr = d["ATR"].to_numpy(dtype=float)
+    st_dir = d["ST_dir"].to_numpy(dtype=int)
     n = len(d)
-
-    target = d["ST_dir"].to_numpy(dtype=float)
-    if mode == "long-only":
-        target = np.where(target > 0, 1.0, 0.0)
-    elif mode == "short-only":
-        target = np.where(target < 0, -1.0, 0.0)
-    elif mode != "long-short":
-        raise ValueError("mode musi być: long-short, long-only albo short-only")
-
-    # Pozycja po otwarciu świecy i = sygnał z zamknięcia świecy i-1 (brak look-ahead)
-    pos = np.zeros(n)
-    pos[1:] = target[:-1]
 
     fee = fee_bps / 10_000.0
     idx = d.index
     equity = np.empty(n)
+    pos = np.zeros(n)                # pozycja po otwarciu świecy
+    sl_line = np.full(n, np.nan)     # poziomy SL/TP do wykresu
+    tp_line = np.full(n, np.nan)
     cash = float(initial_capital)    # kapitał zrealizowany
     units = 0.0                      # uncje (+ long, - short)
-    entry_price = 0.0
+    entry_price = sl = tp = 0.0
     entry_i = 0
     start_equity = cash
-    side = 0.0
+    side = 0
+    blocked = 0                      # kierunek trendu zablokowany po wyjściu z SL/TP
     trades = []
 
-    def close_trade(i_out: int, exit_price: float, still_open: bool, eq_after: float) -> None:
+    def close_position(i_out: int, exit_price: float, reason: str) -> None:
+        nonlocal cash, units, side
+        cash += units * (exit_price - entry_price)
+        cash -= abs(units) * exit_price * fee
         trades.append(["LONG" if side > 0 else "SHORT", idx[entry_i], entry_price,
                        idx[i_out], exit_price, i_out - entry_i,
-                       (eq_after / start_equity - 1.0) * 100.0, still_open])
+                       (cash / start_equity - 1.0) * 100.0, reason, False])
+        units, side = 0.0, 0
 
     for i in range(n):
-        if pos[i] != side:
-            if side != 0:                                    # zamknięcie po cenie otwarcia
-                cash += units * (o[i] - entry_price)
-                cash -= abs(units) * o[i] * fee
-                close_trade(i, o[i], False, cash)
-                units = 0.0
-            if pos[i] != 0:                                  # otwarcie nowej pozycji
+        # 1) Sygnał z zamknięcia poprzedniej świecy -> zlecenie na otwarciu tej świecy
+        want = 0
+        if i > 0:
+            sig = st_dir[i - 1]
+            if blocked and sig != blocked:
+                blocked = 0                                  # trend się zmienił -> odblokuj
+            if sig in allowed and sig != blocked:
+                want = sig
+        if want != side:
+            if side != 0:
+                close_position(i, o[i], "Sygnał")
+            if want != 0:
                 start_equity = cash
                 cash -= cash * fee
-                units = pos[i] * cash / o[i]
-                entry_price, entry_i = o[i], i
-            side = pos[i]
+                units = want * cash / o[i]
+                entry_price, entry_i, side = o[i], i, want
+                sl, tp = stops.levels(side, entry_price, atr[i - 1])
+        pos[i] = side
+
+        # 2) Stop loss / take profit w trakcie świecy
+        if side != 0 and stops.active:
+            sl_line[i], tp_line[i] = sl, tp
+            exit_price, reason = None, None
+            if side > 0:
+                if not np.isnan(sl) and o[i] <= sl:
+                    exit_price, reason = o[i], "SL"          # luka poniżej stopa
+                elif not np.isnan(tp) and o[i] >= tp:
+                    exit_price, reason = o[i], "TP"          # luka powyżej TP
+                elif not np.isnan(sl) and lo[i] <= sl:
+                    exit_price, reason = sl, "SL"
+                elif not np.isnan(tp) and h[i] >= tp:
+                    exit_price, reason = tp, "TP"
+            else:
+                if not np.isnan(sl) and o[i] >= sl:
+                    exit_price, reason = o[i], "SL"
+                elif not np.isnan(tp) and o[i] <= tp:
+                    exit_price, reason = o[i], "TP"
+                elif not np.isnan(sl) and h[i] >= sl:
+                    exit_price, reason = sl, "SL"
+                elif not np.isnan(tp) and lo[i] <= tp:
+                    exit_price, reason = tp, "TP"
+            if exit_price is not None:
+                blocked = side
+                close_position(i, exit_price, reason)
+
         equity[i] = cash + units * (c[i] - entry_price)
 
     if side != 0:                                            # pozycja otwarta na końcu danych
-        close_trade(n - 1, c[-1], True, equity[-1])
+        trades.append(["LONG" if side > 0 else "SHORT", idx[entry_i], entry_price,
+                       idx[-1], c[-1], n - 1 - entry_i,
+                       (equity[-1] / start_equity - 1.0) * 100.0, "Otwarta", True])
 
     trades = pd.DataFrame(trades, columns=["Kierunek", "Wejście", "Cena wejścia", "Wyjście",
-                                           "Cena wyjścia", "Świece", "Zwrot %", "Otwarta"])
+                                           "Cena wyjścia", "Świece", "Zwrot %", "Powód wyjścia",
+                                           "Otwarta"])
     d["Position"] = pos
+    d["SL"] = sl_line
+    d["TP"] = tp_line
     d["Equity"] = equity
     d["BuyHold"] = initial_capital * c / o[0]
 
     stats = _compute_stats(d["Equity"], idx, trades, exposure=np.mean(pos != 0))
+    if stops.active:
+        reasons = trades["Powód wyjścia"]
+        stats["Wyjścia przez SL"] = int((reasons == "SL").sum())
+        stats["Wyjścia przez TP"] = int((reasons == "TP").sum())
+        stats["Wyjścia przez sygnał"] = int((reasons == "Sygnał").sum())
     bh_stats = _compute_stats(d["BuyHold"], idx, None, exposure=1.0)
     return BacktestResult(d, trades, stats, bh_stats)
 
@@ -314,7 +430,8 @@ def _compute_stats(equity: pd.Series, index: pd.DatetimeIndex, trades: pd.DataFr
 # --------------------------------------------------------------------------- #
 
 def optimize(df: pd.DataFrame, periods, multipliers, mode: str, fee_bps: float,
-             metric: str, split: float | None, top: int = 10) -> tuple[pd.DataFrame, tuple]:
+             metric: str, split: float | None, stops: StopRules | None = None,
+             top: int = 10) -> tuple[pd.DataFrame, tuple]:
     """
     Siatka parametrów. Gdy podano split (np. 0.7), parametry dobierane są na pierwszych 70%
     danych (in-sample), a najlepszy zestaw jest sprawdzany na pozostałych 30% (out-of-sample).
@@ -323,7 +440,7 @@ def optimize(df: pd.DataFrame, periods, multipliers, mode: str, fee_bps: float,
     rows = []
     for p, m in itertools.product(periods, multipliers):
         ind = supertrend(df, p, m)                 # wskaźnik na całości -> brak luki na rozgrzewkę
-        res = run_backtest(ind.iloc[:cut], mode, fee_bps)
+        res = run_backtest(ind.iloc[:cut], mode, fee_bps, stops=stops)
         rows.append({"ATR": p, "Mnożnik": m, **{k: res.stats[k] for k in
                      ("CAGR %", "Sharpe", "Max drawdown %", "Calmar", "Profit factor",
                       "Liczba transakcji")}})
@@ -406,9 +523,19 @@ def plot_results(res: BacktestResult, path: str, title: str) -> None:
                     edgecolor="white", linewidth=1.5, zorder=5, label="Wejście LONG")
         ax1.scatter(shorts["Wejście"], shorts["Cena wejścia"], marker="v", s=60, color=down,
                     edgecolor="white", linewidth=1.5, zorder=5, label="Wejście SHORT")
+        sl_hits = t[t["Powód wyjścia"] == "SL"]
+        tp_hits = t[t["Powód wyjścia"] == "TP"]
+        if len(sl_hits):
+            ax1.scatter(sl_hits["Wyjście"], sl_hits["Cena wyjścia"], marker="x", s=50,
+                        color=ink, linewidth=1.5, zorder=6, label="Wyjście – stop loss")
+        if len(tp_hits):
+            ax1.scatter(tp_hits["Wyjście"], tp_hits["Cena wyjścia"], marker="o", s=50,
+                        facecolor="white", edgecolor=ink, linewidth=1.5, zorder=6,
+                        label="Wyjście – take profit")
     ax1.set_ylabel("Cena (USD)", color=ink2)
     ax1.set_title(title, color=ink, fontsize=13, loc="left")
-    ax1.legend(loc="upper left", frameon=False, fontsize=9, labelcolor=ink2)
+    ax1.legend(loc="upper left", frameon=False, fontsize=9, labelcolor=ink2,
+               ncol=2 if len(ax1.get_legend_handles_labels()[0]) > 5 else 1)
 
     # 2) Krzywa kapitału
     ax2.plot(d.index, d["Equity"], color=c_strat, linewidth=2, label="SuperTrend")
@@ -466,6 +593,16 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="koszt za stronę w punktach bazowych (2 bps = 0.02%%)")
     st.add_argument("--capital", type=float, default=10_000.0, help="kapitał początkowy")
 
+    risk = p.add_argument_group("stop loss / take profit (od ceny wejścia, domyślnie wyłączone)")
+    risk.add_argument("--sl-pct", type=float, default=None, help="stop loss w %% ceny, np. 1.5")
+    risk.add_argument("--sl-atr", type=float, default=None,
+                      help="stop loss jako wielokrotność ATR, np. 2")
+    risk.add_argument("--tp-pct", type=float, default=None, help="take profit w %% ceny, np. 4")
+    risk.add_argument("--tp-atr", type=float, default=None,
+                      help="take profit jako wielokrotność ATR, np. 6")
+    risk.add_argument("--tp-rr", type=float, default=None,
+                      help="take profit jako wielokrotność ryzyka (odległości SL), np. 2 = 1:2")
+
     opt = p.add_argument_group("optymalizacja")
     opt.add_argument("--optimize", action="store_true", help="przeszukaj siatkę parametrów")
     opt.add_argument("--periods", type=_ints, default=_ints("7,10,14,20,30"),
@@ -486,6 +623,10 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 def main(argv=None) -> None:
     a = parse_args(argv)
+    try:
+        stops = StopRules(a.sl_pct, a.sl_atr, a.tp_pct, a.tp_atr, a.tp_rr)
+    except ValueError as e:
+        sys.exit(f"Błąd parametrów SL/TP: {e}")
 
     if a.csv:
         df = load_csv(a.csv)
@@ -504,21 +645,23 @@ def main(argv=None) -> None:
     period, mult = a.atr_period, a.multiplier
     if a.optimize:
         _, (period, mult) = optimize(df, a.periods, a.multipliers, a.mode, a.fee_bps,
-                                     a.metric, a.split)
+                                     a.metric, a.split, stops)
         print(f"\nNajlepsze parametry: ATR={period}, mnożnik={mult}")
 
     ind = supertrend(df, period, mult)
     title = f"SuperTrend({period}, {mult:g}) – {name} – {a.mode}, koszt {a.fee_bps:g} bps/stronę"
+    if stops.active:
+        title += f" – {stops.describe()}"
 
     if a.optimize and a.split:
         cut = int(len(ind) * a.split)
-        print_report(run_backtest(ind.iloc[:cut], a.mode, a.fee_bps, a.capital),
+        print_report(run_backtest(ind.iloc[:cut], a.mode, a.fee_bps, a.capital, stops),
                      "IN-SAMPLE (dane użyte do optymalizacji)")
-        res = run_backtest(ind.iloc[cut:], a.mode, a.fee_bps, a.capital)
+        res = run_backtest(ind.iloc[cut:], a.mode, a.fee_bps, a.capital, stops)
         print_report(res, "OUT-OF-SAMPLE (dane niewidziane przez optymalizację)")
         title += " – out-of-sample"
     else:
-        res = run_backtest(ind, a.mode, a.fee_bps, a.capital)
+        res = run_backtest(ind, a.mode, a.fee_bps, a.capital, stops)
         print_report(res, title)
 
     if len(res.trades) and a.show_trades:

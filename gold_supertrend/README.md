@@ -20,6 +20,12 @@ python backtest_supertrend.py --mode long-only --atr-period 14 --multiplier 2.5
 # własne dane (np. eksport XAUUSD H1 z MT4/MT5 albo CSV ze Stooq)
 python backtest_supertrend.py --csv xauusd_h1.csv --plot wynik.png --trades-csv transakcje.csv
 
+# stop loss 2×ATR i take profit 2× ryzyko (1:2)
+python backtest_supertrend.py --sl-atr 2 --tp-rr 2 --plot wynik.png
+
+# stop loss 1,5% i take profit 4%, tylko long
+python backtest_supertrend.py --mode long-only --sl-pct 1.5 --tp-pct 4
+
 # optymalizacja na 70% danych + test na pozostałych 30% (out-of-sample)
 python backtest_supertrend.py --optimize --split 0.7 --plot oos.png
 ```
@@ -32,5 +38,27 @@ Wszystkie opcje: `python backtest_supertrend.py --help`
 - Sygnał powstaje na zamknięciu świecy, a zlecenie wykonuje się po cenie otwarcia następnej świecy, więc backtest nie korzysta z przyszłych danych.
 - Przy wejściu cały kapitał trafia w pozycję (bez dźwigni). Koszt (`--fee-bps`) jest liczony przy każdym wejściu i wyjściu.
 - Wynik zawiera: CAGR, Sharpe, Sortino, max drawdown, Calmar, skuteczność, profit factor i listę transakcji. Wszystko jest porównane z Buy & Hold.
+
+## Stop loss i take profit
+
+Oba są domyślnie wyłączone. Poziomy liczy się raz, przy wejściu, od ceny wejścia:
+
+| Opcja | Znaczenie |
+|---|---|
+| `--sl-pct 1.5` | stop loss 1,5% od wejścia |
+| `--sl-atr 2` | stop loss 2×ATR (ATR ze świecy, na której powstał sygnał) |
+| `--tp-pct 4` | take profit 4% od wejścia |
+| `--tp-atr 6` | take profit 6×ATR |
+| `--tp-rr 2` | take profit = 2× odległość stop lossa (wymaga SL) |
+
+Jak to jest liczone:
+
+- Poziomy są sprawdzane w każdej świecy po cenach High i Low, także w świecy wejścia.
+- Gdy cena otworzy się już za stopem albo za take profitem (luka cenowa), wyjście następuje po cenie otwarcia. Tak to wygląda na realnym rachunku.
+- Gdy w jednej świecy dotknięte są oba poziomy, skrypt przyjmuje, że pierwszy był stop loss. To wariant ostrożny. Dla dokładniejszych wyników użyj danych z niższego interwału, np. H1.
+- Po wyjściu z SL/TP strategia nie wchodzi ponownie w tym samym trendzie. Czeka na następną zmianę kierunku SuperTrendu.
+- Jeśli żaden poziom nie zostanie trafiony, pozycja zamyka się normalnie, na zmianie trendu.
+
+W raporcie są liczby wyjść przez SL, TP i sygnał, a w liście transakcji kolumna „Powód wyjścia”.
 
 Uwaga: wyniki z optymalizacji na całym okresie są zawyżone (dopasowanie do historii). Wiarygodniejszy jest wynik out-of-sample z `--split`.
