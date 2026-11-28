@@ -20,6 +20,12 @@ python backtest_supertrend.py --mode long-only --atr-period 14 --multiplier 2.5
 # własne dane (np. eksport XAUUSD H1 z MT4/MT5 albo CSV ze Stooq)
 python backtest_supertrend.py --csv xauusd_h1.csv --plot wynik.png --trades-csv transakcje.csv
 
+# filtr trendu EMA 200 (long tylko nad EMA, short tylko pod EMA)
+python backtest_supertrend.py --ema 200 --plot wynik.png
+
+# EMA 200 + stop loss 2×ATR + take profit 1:2
+python backtest_supertrend.py --ema 200 --sl-atr 2 --tp-rr 2 --plot wynik.png
+
 # stop loss 2×ATR i take profit 2× ryzyko (1:2)
 python backtest_supertrend.py --sl-atr 2 --tp-rr 2 --plot wynik.png
 
@@ -38,6 +44,18 @@ Wszystkie opcje: `python backtest_supertrend.py --help`
 - Sygnał powstaje na zamknięciu świecy, a zlecenie wykonuje się po cenie otwarcia następnej świecy, więc backtest nie korzysta z przyszłych danych.
 - Przy wejściu cały kapitał trafia w pozycję (bez dźwigni). Koszt (`--fee-bps`) jest liczony przy każdym wejściu i wyjściu.
 - Wynik zawiera: CAGR, Sharpe, Sortino, max drawdown, Calmar, skuteczność, profit factor i listę transakcji. Wszystko jest porównane z Buy & Hold.
+
+## Filtr trendu EMA
+
+Filtr jest domyślnie wyłączony. Włączasz go opcją `--ema 200` (możesz podać dowolny okres, np. `--ema 100`).
+
+- LONG otwiera się tylko wtedy, gdy SuperTrend jest wzrostowy i cena zamknęła się nad EMA.
+- SHORT otwiera się tylko wtedy, gdy SuperTrend jest spadkowy i cena zamknęła się pod EMA.
+- Gdy SuperTrend i EMA się nie zgadzają, strategia nie ma pozycji. Wejście nastąpi, gdy cena przetnie EMA w kierunku trwającego trendu SuperTrendu.
+- Filtr blokuje tylko wejścia. Otwarta pozycja trwa do zmiany SuperTrendu albo do SL/TP.
+- `--ema-exit` dodatkowo zamyka pozycję, gdy cena zamknie się po złej stronie EMA. W liście transakcji taki powód wyjścia to „EMA”. Uwaga: przy cenie krążącej wokół EMA daje to dużo krótkich transakcji.
+
+Wskaźniki (EMA, ATR) liczone są także na świecach sprzed `--start`, żeby EMA 200 była gotowa od pierwszego dnia backtestu. Dla Yahoo skrypt sam pobiera dodatkową historię (dla interwałów od 1d wzwyż). Dla pliku CSV używana jest cała historia z pliku. Jeśli jest jej za mało, skrypt wypisze ostrzeżenie.
 
 ## Stop loss i take profit
 

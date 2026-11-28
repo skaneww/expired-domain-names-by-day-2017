@@ -15,6 +15,7 @@ Zasady strategii
 * Koszt transakcyjny (prowizja + spread/poślizg) w punktach bazowych za stronę.
 * Opcjonalnie stop loss i take profit (w % ceny, w ATR albo TP jako wielokrotność ryzyka).
   Po wyjściu z SL/TP strategia czeka na kolejną zmianę trendu SuperTrend.
+* Opcjonalny filtr trendu EMA (np. 200): LONG tylko nad EMA, SHORT tylko pod EMA.
 
 Źródła danych
 -------------
@@ -32,6 +33,7 @@ Przykłady
     python backtest_supertrend.py --optimize --split 0.7
     python backtest_supertrend.py --sl-atr 2 --tp-rr 2 --plot wynik.png
     python backtest_supertrend.py --sl-pct 1.5 --tp-pct 4 --mode long-only
+    python backtest_supertrend.py --ema 200 --sl-atr 2 --tp-rr 2 --plot wynik.png
 """
 
 from __future__ import annotations
@@ -178,6 +180,23 @@ def supertrend(df: pd.DataFrame, atr_period: int = 10, multiplier: float = 3.0) 
     return out
 
 
+def add_ema(df: pd.DataFrame, period: int = 200) -> pd.DataFrame:
+    """
+    Dodaje kolumnę EMA (wykładnicza średnia z Close). Pierwsza wartość = średnia prosta
+    z `period` świec, wcześniej NaN, więc filtr nie działa, dopóki EMA się nie "rozgrzeje".
+    """
+    close = df["Close"].to_numpy(dtype=float)
+    ema = np.full(len(close), np.nan)
+    if len(close) >= period:
+        alpha = 2.0 / (period + 1)
+        ema[period - 1] = close[:period].mean()
+        for i in range(period, len(close)):
+            ema[i] = alpha * close[i] + (1 - alpha) * ema[i - 1]
+    out = df.copy()
+    out["EMA"] = ema
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # Backtest
 # --------------------------------------------------------------------------- #
@@ -247,7 +266,8 @@ class BacktestResult:
 
 def run_backtest(df: pd.DataFrame, mode: str = "long-short", fee_bps: float = 2.0,
                  initial_capital: float = 10_000.0,
-                 stops: StopRules | None = None) -> BacktestResult:
+                 stops: StopRules | None = None, ema_filter: bool = False,
+                 ema_exit: bool = False) -> BacktestResult:
     """
     df musi zawierać Open/High/Low/Close, ATR oraz ST_dir (wynik funkcji supertrend()).
 
@@ -262,6 +282,13 @@ def run_backtest(df: pd.DataFrame, mode: str = "long-short", fee_bps: float = 2.
       * SL i TP trafione w tej samej świecy -> przyjmujemy SL (wariant ostrożny),
       * po wyjściu z SL/TP czekamy na kolejną zmianę trendu SuperTrend
         (nie wchodzimy ponownie w tym samym trendzie).
+
+    Filtr trendu EMA (ema_filter=True, wymaga kolumny EMA z add_ema()):
+      * LONG tylko gdy Close > EMA, SHORT tylko gdy Close < EMA (na świecy sygnałowej),
+      * gdy SuperTrend i EMA się nie zgadzają -> brak pozycji; wejście nastąpi, gdy
+        cena przetnie EMA w kierunku trwającego trendu SuperTrend,
+      * filtr blokuje tylko WEJŚCIA; otwarta pozycja trwa do zmiany SuperTrendu / SL / TP,
+      * ema_exit=True: dodatkowo zamknij pozycję, gdy cena zamknie się po złej stronie EMA.
     """
     if mode not in ("long-short", "long-only", "short-only"):
         raise ValueError("mode musi być: long-short, long-only albo short-only")
@@ -275,6 +302,10 @@ def run_backtest(df: pd.DataFrame, mode: str = "long-short", fee_bps: float = 2.
     c = d["Close"].to_numpy(dtype=float)
     atr = d["ATR"].to_numpy(dtype=float)
     st_dir = d["ST_dir"].to_numpy(dtype=int)
+    if ema_filter:
+        if "EMA" not in d.columns:
+            raise ValueError("ema_filter=True wymaga kolumny EMA (użyj add_ema())")
+        ema = d["EMA"].to_numpy(dtype=float)
     n = len(d)
 
     fee = fee_bps / 10_000.0
@@ -303,16 +334,24 @@ def run_backtest(df: pd.DataFrame, mode: str = "long-short", fee_bps: float = 2.
 
     for i in range(n):
         # 1) Sygnał z zamknięcia poprzedniej świecy -> zlecenie na otwarciu tej świecy
-        want = 0
+        want, exit_reason = 0, "Sygnał"
         if i > 0:
             sig = st_dir[i - 1]
             if blocked and sig != blocked:
                 blocked = 0                                  # trend się zmienił -> odblokuj
+            if ema_filter:                                   # NaN (rozgrzewka) -> False
+                trend_ok = ((sig > 0 and c[i - 1] > ema[i - 1]) or
+                            (sig < 0 and c[i - 1] < ema[i - 1]))
+            else:
+                trend_ok = True
             if sig in allowed and sig != blocked:
-                want = sig
+                if trend_ok or (side == sig and not ema_exit):
+                    want = sig                               # nowe wejście albo trzymanie
+                elif side == sig:
+                    exit_reason = "EMA"                      # cena po złej stronie EMA
         if want != side:
             if side != 0:
-                close_position(i, o[i], "Sygnał")
+                close_position(i, o[i], exit_reason)
             if want != 0:
                 start_equity = cash
                 cash -= cash * fee
@@ -364,10 +403,13 @@ def run_backtest(df: pd.DataFrame, mode: str = "long-short", fee_bps: float = 2.
     d["BuyHold"] = initial_capital * c / o[0]
 
     stats = _compute_stats(d["Equity"], idx, trades, exposure=np.mean(pos != 0))
-    if stops.active:
+    if stops.active or ema_exit:
         reasons = trades["Powód wyjścia"]
-        stats["Wyjścia przez SL"] = int((reasons == "SL").sum())
-        stats["Wyjścia przez TP"] = int((reasons == "TP").sum())
+        if stops.active:
+            stats["Wyjścia przez SL"] = int((reasons == "SL").sum())
+            stats["Wyjścia przez TP"] = int((reasons == "TP").sum())
+        if ema_exit:
+            stats["Wyjścia przez EMA"] = int((reasons == "EMA").sum())
         stats["Wyjścia przez sygnał"] = int((reasons == "Sygnał").sum())
     bh_stats = _compute_stats(d["BuyHold"], idx, None, exposure=1.0)
     return BacktestResult(d, trades, stats, bh_stats)
@@ -431,25 +473,33 @@ def _compute_stats(equity: pd.Series, index: pd.DatetimeIndex, trades: pd.DataFr
 
 def optimize(df: pd.DataFrame, periods, multipliers, mode: str, fee_bps: float,
              metric: str, split: float | None, stops: StopRules | None = None,
+             ema_filter: bool = False, ema_exit: bool = False, first=None,
              top: int = 10) -> tuple[pd.DataFrame, tuple]:
     """
     Siatka parametrów. Gdy podano split (np. 0.7), parametry dobierane są na pierwszych 70%
     danych (in-sample), a najlepszy zestaw jest sprawdzany na pozostałych 30% (out-of-sample).
+    `first` = początek backtestu; wcześniejsze świece służą tylko do rozgrzania wskaźników.
     """
-    cut = int(len(df) * split) if split else len(df)
+    base = _from(df, first)
+    cut = int(len(base) * split) if split else len(base)
     rows = []
     for p, m in itertools.product(periods, multipliers):
-        ind = supertrend(df, p, m)                 # wskaźnik na całości -> brak luki na rozgrzewkę
-        res = run_backtest(ind.iloc[:cut], mode, fee_bps, stops=stops)
+        ind = _from(supertrend(df, p, m), first)   # wskaźnik na całości -> brak luki na rozgrzewkę
+        res = run_backtest(ind.iloc[:cut], mode, fee_bps, stops=stops,
+                           ema_filter=ema_filter, ema_exit=ema_exit)
         rows.append({"ATR": p, "Mnożnik": m, **{k: res.stats[k] for k in
                      ("CAGR %", "Sharpe", "Max drawdown %", "Calmar", "Profit factor",
                       "Liczba transakcji")}})
     table = pd.DataFrame(rows).sort_values(metric, ascending=False).reset_index(drop=True)
     best = (int(table.loc[0, "ATR"]), float(table.loc[0, "Mnożnik"]))
     print(f"\n=== Top {top} parametrów wg '{metric}'"
-          f"{' (in-sample: ' + _range(df.iloc[:cut]) + ')' if split else ''} ===")
+          f"{' (in-sample: ' + _range(base.iloc[:cut]) + ')' if split else ''} ===")
     print(table.head(top).to_string(index=False, float_format=lambda x: f"{x:,.2f}"))
     return table, best
+
+
+def _from(df: pd.DataFrame, first) -> pd.DataFrame:
+    return df[df.index >= first] if first is not None else df
 
 
 def _range(df: pd.DataFrame) -> str:
@@ -493,6 +543,7 @@ def plot_results(res: BacktestResult, path: str, title: str) -> None:
 
     ink, ink2, grid, axis = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
     up, down = "#008a17", "#ec4647"
+    c_ema = "#6a4ce2"
     c_strat, c_bh = "#257de0", "#f47230"
 
     d = res.data
@@ -512,6 +563,8 @@ def plot_results(res: BacktestResult, path: str, title: str) -> None:
 
     # 1) Cena + SuperTrend
     ax1.plot(d.index, d["Close"], color=ink, linewidth=1.0, label="Cena zamknięcia")
+    if "EMA" in d.columns:
+        ax1.plot(d.index, d["EMA"], color=c_ema, linewidth=1.5, label="EMA (filtr trendu)")
     st_up = d["ST"].where(d["ST_dir"] == 1)
     st_dn = d["ST"].where(d["ST_dir"] == -1)
     ax1.plot(d.index, st_up, color=up, linewidth=2, label="SuperTrend – trend wzrostowy")
@@ -564,6 +617,10 @@ def plot_results(res: BacktestResult, path: str, title: str) -> None:
 # CLI
 # --------------------------------------------------------------------------- #
 
+# Przybliżona liczba dni kalendarzowych na świecę (do pobrania historii na rozgrzewkę)
+_CAL_DAYS_PER_BAR = {"1d": 1.5, "5d": 7.5, "1wk": 7.5, "1mo": 31, "3mo": 92}
+
+
 def _floats(s: str) -> list[float]:
     return [float(x) for x in s.split(",")]
 
@@ -592,6 +649,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     st.add_argument("--fee-bps", type=float, default=2.0,
                     help="koszt za stronę w punktach bazowych (2 bps = 0.02%%)")
     st.add_argument("--capital", type=float, default=10_000.0, help="kapitał początkowy")
+
+    flt = p.add_argument_group("filtr trendu (domyślnie wyłączony)")
+    flt.add_argument("--ema", type=int, default=None,
+                     help="filtr EMA, np. 200: LONG tylko nad EMA, SHORT tylko pod EMA")
+    flt.add_argument("--ema-exit", action="store_true",
+                     help="zamykaj pozycję, gdy cena zamknie się po złej stronie EMA")
 
     risk = p.add_argument_group("stop loss / take profit (od ceny wejścia, domyślnie wyłączone)")
     risk.add_argument("--sl-pct", type=float, default=None, help="stop loss w %% ceny, np. 1.5")
@@ -627,41 +690,60 @@ def main(argv=None) -> None:
         stops = StopRules(a.sl_pct, a.sl_atr, a.tp_pct, a.tp_atr, a.tp_rr)
     except ValueError as e:
         sys.exit(f"Błąd parametrów SL/TP: {e}")
+    if a.ema_exit and not a.ema:
+        sys.exit("--ema-exit wymaga --ema (np. --ema 200)")
+    if a.ema is not None and a.ema < 2:
+        sys.exit("--ema musi być >= 2")
 
+    # Wskaźniki liczymy także na świecach sprzed --start (rozgrzewka), a sam backtest
+    # zaczyna się dokładnie od --start - tak samo dla strategii i dla Buy & Hold.
+    warmup = max(a.ema or 0, a.atr_period, max(a.periods) if a.optimize else 0)
     if a.csv:
-        df = load_csv(a.csv)
-        if a.start:
-            df = df[df.index >= pd.Timestamp(a.start)]
+        df = load_csv(a.csv)                                 # cały plik = maks. historia
         if a.end:
             df = df[df.index <= pd.Timestamp(a.end)]
+        first = pd.Timestamp(a.start) if a.start else None
         name = a.csv
     else:
-        df = load_yahoo(a.ticker, a.start or "2010-01-01", a.end, a.interval)
+        first = pd.Timestamp(a.start or "2010-01-01")
+        days_per_bar = _CAL_DAYS_PER_BAR.get(a.interval, 0)  # intraday: bez zapasu (limity Yahoo)
+        dl_start = first - pd.Timedelta(days=int(warmup * days_per_bar * 1.2) + 1)
+        df = load_yahoo(a.ticker, f"{dl_start:%Y-%m-%d}", a.end, a.interval)
         name = a.ticker
 
-    if len(df) < max(a.atr_period, max(a.periods) if a.optimize else 0) + 2:
-        sys.exit("Za mało danych do backtestu.")
+    if len(_from(df, first)) < 2 or len(df) <= warmup + 1:
+        sys.exit(f"Za mało danych do backtestu ({len(df)} świec, rozgrzewka wskaźników: {warmup}).")
+    if a.ema:
+        df = add_ema(df, a.ema)
+        cold = int(_from(df, first)["EMA"].isna().sum())
+        if cold:
+            print(f"Uwaga: za mało historii przed startem - EMA {a.ema} jest gotowa dopiero "
+                  f"po {cold} świecach backtestu (do tego czasu brak wejść).")
+    bt = dict(mode=a.mode, fee_bps=a.fee_bps, initial_capital=a.capital, stops=stops,
+              ema_filter=bool(a.ema), ema_exit=a.ema_exit)
 
     period, mult = a.atr_period, a.multiplier
     if a.optimize:
         _, (period, mult) = optimize(df, a.periods, a.multipliers, a.mode, a.fee_bps,
-                                     a.metric, a.split, stops)
+                                     a.metric, a.split, stops, bool(a.ema), a.ema_exit, first)
         print(f"\nNajlepsze parametry: ATR={period}, mnożnik={mult}")
 
-    ind = supertrend(df, period, mult)
+    ind = _from(supertrend(df, period, mult), first)
     title = f"SuperTrend({period}, {mult:g}) – {name} – {a.mode}, koszt {a.fee_bps:g} bps/stronę"
+    if a.ema:
+        title += f" – filtr EMA {a.ema}" + (" (+wyjście)" if a.ema_exit else "")
     if stops.active:
         title += f" – {stops.describe()}"
 
     if a.optimize and a.split:
         cut = int(len(ind) * a.split)
-        print_report(run_backtest(ind.iloc[:cut], a.mode, a.fee_bps, a.capital, stops),
+        print_report(run_backtest(ind.iloc[:cut], **bt),
                      "IN-SAMPLE (dane użyte do optymalizacji)")
-        res = run_backtest(ind.iloc[cut:], a.mode, a.fee_bps, a.capital, stops)
+        res = run_backtest(ind.iloc[cut:], **bt)
         print_report(res, "OUT-OF-SAMPLE (dane niewidziane przez optymalizację)")
         title += " – out-of-sample"
     else:
-        res = run_backtest(ind, a.mode, a.fee_bps, a.capital, stops)
+        res = run_backtest(ind, **bt)
         print_report(res, title)
 
     if len(res.trades) and a.show_trades:
