@@ -111,6 +111,10 @@ def _clean_ohlc(df: pd.DataFrame) -> pd.DataFrame:
     df = df[~df.index.duplicated(keep="last")]
     # Odrzuć ewidentnie błędne świece (np. zerowe ceny z eksportu)
     df = df[(df > 0).all(axis=1)]
+    # Yahoo (zwłaszcza stare dane kontraktów) ma świece z High < Close albo Low > Open:
+    # rozszerz High/Low tak, aby obejmowały Open i Close (ważne dla SL/TP)
+    df["High"] = df[["Open", "High", "Low", "Close"]].max(axis=1)
+    df["Low"] = df[["Open", "High", "Low", "Close"]].min(axis=1)
     return df
 
 
